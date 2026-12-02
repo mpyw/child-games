@@ -16,14 +16,34 @@ const TICK: Duration = Duration::from_millis(25);
 /// 連続した区間の平均だと、その瞬間の物音ひとつで跳ね上がる。
 const FLOOR_CHUNKS: usize = 8;
 
+/// これだけ音が届かなければ、入力ストリームが止まったとみなす。
+///
+/// コールバックはふだん数ミリ秒ごとに来る（ALSA の1周期）。1秒も空くのは
+/// 普通の揺れではない。
+const STALL: Duration = Duration::from_secs(1);
+
 /// 入力ストリームを開きっぱなしにして持ち回す。
 ///
 /// 呼ばれるたびに開き直すと、CoreAudio / ALSA のデバイス初期化に
 /// 数百ミリ秒かかり、その間の声が録れない。質問の直後こそ子どもが
 /// 叫ぶ瞬間なので、ここを取りこぼすと第一声が丸ごと消える。
+///
+/// ただし**止まったら開き直す**（`revive`）。
 pub struct Ears {
-    _stream: cpal::Stream,
+    /// 開き直すときは、先に古いものを閉じないと同じデバイスを開けない
+    /// （V15AF の録音は1本しか開けない）。閉じてから開くまでの間と、
+    /// 開き直しに失敗したときは `None`。
+    stream: Option<cpal::Stream>,
     buf: Arc<Mutex<Vec<f32>>>,
+    /// コールバックが最後に来た時刻。止まったことはここで知る。
+    ///
+    /// **止まったストリームはエラーを投げない。** 実機で V15AF の録音が
+    /// 48日目に止まったとき、ALSA の状態は `RUNNING` のまま読み取り位置
+    /// （`hw_ptr`）だけが進まなくなっていた。カーネルにもエラーは出ず、
+    /// 同じ USB 機器のカメラは動き続けていた。cpal のエラーのコールバックも
+    /// 呼ばれないので、`fault` では捕まらない。アプリを起動し直したら
+    /// 録れるようになった。
+    last: Arc<Mutex<Instant>>,
     rate: u32,
     /// 環境ノイズの推定値。毎回の観測で更新する。
     floor: f32,
@@ -39,51 +59,10 @@ pub struct Ears {
 
 impl Ears {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let device = input_device(&cfg.listen)?;
-        let supported = device.default_input_config()?;
-        let rate = supported.sample_rate().0;
-        eprintln!(
-            "  マイク {}（{} ch / {} Hz）",
-            device.name().unwrap_or_else(|_| "?".into()),
-            supported.channels(),
-            rate
-        );
-        let channels = supported.channels() as usize;
-        let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-
         let buf = Arc::new(Mutex::new(Vec::<f32>::new()));
-
-        // **溜めっぱなしにしない。** ストリームは開きっぱなしなので、
-        // listen() が呼ばれない間も溜まり続ける。「もう1回」の待ちは
-        // 押されるまで無期限なので、上限が無いと際限なく増える。
-        // 16kHz でも毎時 230MB、48kHz なら 0.7GB。テレビに繋ぎっぱなしの
-        // 玩具でそれをやると、朝には起きてこない。
-        //
-        // listen() は頭で捨ててから聞くので、待ちの間のぶんは要らない。
-        let cap = (rate as f32 * (cfg.listen.max().as_secs_f32() + 2.0)) as usize;
-
+        let last = Arc::new(Mutex::new(Instant::now()));
         let fault = Arc::new(Mutex::new(None::<String>));
-
-        // **サンプルの型ごとに呼び分ける。** クロージャで束ねようとすると
-        // 最初の型に固定されてしまうので、関数をそのまま呼ぶ。
-        let sink = Sink {
-            channels,
-            cap,
-            buf: &buf,
-            fault: &fault,
-        };
-        let stream = match format {
-            cpal::SampleFormat::F32 => sink.open(&device, &config, |s: f32| s)?,
-            cpal::SampleFormat::I16 => {
-                sink.open(&device, &config, |s: i16| s as f32 / i16::MAX as f32)?
-            }
-            cpal::SampleFormat::U16 => {
-                sink.open(&device, &config, |s: u16| (s as f32 - 32768.0) / 32768.0)?
-            }
-            other => anyhow::bail!("未対応のサンプル形式: {other:?}"),
-        };
-        stream.play()?;
+        let (stream, rate) = start(&cfg.listen, &buf, &last, &fault)?;
 
         // 環境ノイズを測ってしきい値を決める。部屋の静かさは
         // 環境によって桁が違うので、固定値だと誤発火か取りこぼしになる。
@@ -99,8 +78,9 @@ impl Ears {
         levels.sort_by(|a, b| a.total_cmp(b));
         let floor = levels[FLOOR_CHUNKS / 2];
         let ears = Self {
-            _stream: stream,
+            stream: Some(stream),
             buf,
+            last,
             rate,
             floor,
             cfg: cfg.listen.clone(),
@@ -135,6 +115,39 @@ impl Ears {
         }
     }
 
+    /// 入力ストリームから音が届かなくなっていないか。
+    fn stalled(&self) -> bool {
+        quiet_for(*lock(&self.last), Instant::now()) >= STALL
+    }
+
+    /// 入力ストリームを閉じて開き直す。開けたら `true`。
+    ///
+    /// **失敗しても止めない。** USB を挿し直している最中などは開けないが、
+    /// 少し待てば戻る。玩具ごと落とすより、次の聞き取りでまた試すほうがいい。
+    /// そのあいだ遊びは「無言」でランダムな色を出す。
+    fn revive(&mut self) -> bool {
+        eprintln!(
+            "  ⚠ マイクの音が {:.1}秒届いていない。開き直す",
+            quiet_for(*lock(&self.last), Instant::now()).as_secs_f32()
+        );
+        // **先に閉じる。** 開いたまま次を開くと、録音を1本しか開けない
+        // デバイスでは使用中で落ちる。
+        self.stream = None;
+        // 止まる前の音を、新しい音の前に残さない。
+        lock(&self.buf).clear();
+        match start(&self.cfg, &self.buf, &self.last, &self.fault) {
+            Ok((stream, rate)) => {
+                self.stream = Some(stream);
+                self.rate = rate;
+                true
+            }
+            Err(e) => {
+                eprintln!("  ⚠ マイクを開き直せない。次の聞き取りでまた試す: {e:#}");
+                false
+            }
+        }
+    }
+
     /// 環境ノイズの推定を観測で更新する。
     ///
     /// 起動時の一発勝負にすると、その瞬間たまたま騒がしかっただけで
@@ -158,6 +171,13 @@ impl Ears {
     /// 何も聞こえなければ `None`。呼び出し側でランダムな色に倒す。
     pub fn listen(&mut self, max: Duration) -> Result<Option<Vec<f32>>> {
         self.check_fault()?;
+
+        // **聞く前に止まっていないか見る。** 止まっていればバッファは
+        // 止まった時点の音のまま凍っているので、窓を開けても意味が無い。
+        // 開き直せなければ、この回は「無言」で返して次の回にまた試す。
+        if self.stalled() && !self.revive() {
+            return Ok(None);
+        }
 
         // ストリームは鳴っている間も回り続けているので、直前に流した歌が
         // 溜まっている。**末尾だけ残して捨てる。**
@@ -197,8 +217,17 @@ impl Ears {
         let mut quietest = f32::MAX;
         let threshold = self.threshold();
 
+        let mut stalled = false;
+
         while start.elapsed() < max {
             std::thread::sleep(TICK);
+            // **窓の最中に止まることもある。** 凍ったバッファの末尾が
+            // しきい値より上なら「聞こえた」が続いて上限まで待ち、止まる前の
+            // 音を答えとして返してしまう。見つけたら打ち切る。
+            if self.stalled() {
+                stalled = true;
+                break;
+            }
             let level = {
                 let b = lock(&self.buf);
                 rms(&b[b.len().saturating_sub(window)..])
@@ -230,6 +259,12 @@ impl Ears {
             }
         }
 
+        if stalled {
+            // 凍った音で環境ノイズを更新しない。この回は「無言」。
+            self.revive();
+            return Ok(None);
+        }
+
         if quietest < f32::MAX {
             self.update_floor(quietest);
         }
@@ -257,6 +292,70 @@ impl Ears {
     }
 }
 
+/// 入力デバイスを選んで、ストリームを開いて鳴らす。使ったサンプルレートも返す。
+///
+/// 起動時と開き直しの両方がここを通る。開き直しでもデバイスを選び直すので、
+/// USB を挿し直してカード番号が変わっても追える。
+fn start(
+    cfg: &Listen,
+    buf: &Arc<Mutex<Vec<f32>>>,
+    last: &Arc<Mutex<Instant>>,
+    fault: &Arc<Mutex<Option<String>>>,
+) -> Result<(cpal::Stream, u32)> {
+    let device = input_device(cfg)?;
+    let supported = device.default_input_config()?;
+    let rate = supported.sample_rate().0;
+    eprintln!(
+        "  マイク {}（{} ch / {} Hz）",
+        device.name().unwrap_or_else(|_| "?".into()),
+        supported.channels(),
+        rate
+    );
+    let channels = supported.channels() as usize;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+
+    // **溜めっぱなしにしない。** ストリームは開きっぱなしなので、
+    // listen() が呼ばれない間も溜まり続ける。「もう1回」の待ちは
+    // 押されるまで無期限なので、上限が無いと際限なく増える。
+    // 16kHz でも毎時 230MB、48kHz なら 0.7GB。テレビに繋ぎっぱなしの
+    // 玩具でそれをやると、朝には起きてこない。
+    //
+    // listen() は頭で捨ててから聞くので、待ちの間のぶんは要らない。
+    let cap = (rate as f32 * (cfg.max().as_secs_f32() + 2.0)) as usize;
+
+    // 開いた時点を起点にする。最初のコールバックが来るまでの間を
+    // 「止まった」と数えない。
+    *lock(last) = Instant::now();
+
+    // **サンプルの型ごとに呼び分ける。** クロージャで束ねようとすると
+    // 最初の型に固定されてしまうので、関数をそのまま呼ぶ。
+    let sink = Sink {
+        channels,
+        cap,
+        buf,
+        last,
+        fault,
+    };
+    let stream = match format {
+        cpal::SampleFormat::F32 => sink.open(&device, &config, |s: f32| s)?,
+        cpal::SampleFormat::I16 => {
+            sink.open(&device, &config, |s: i16| s as f32 / i16::MAX as f32)?
+        }
+        cpal::SampleFormat::U16 => {
+            sink.open(&device, &config, |s: u16| (s as f32 - 32768.0) / 32768.0)?
+        }
+        other => anyhow::bail!("未対応のサンプル形式: {other:?}"),
+    };
+    stream.play()?;
+    Ok((stream, rate))
+}
+
+/// 最後に音が届いてからの時間。時計が戻って見えても 0 にする。
+fn quiet_for(last: Instant, now: Instant) -> Duration {
+    now.saturating_duration_since(last)
+}
+
 /// 入力ストリームを開くための持ち物。**サンプルの型だけが違う3通りを
 /// 1箇所にまとめる。**
 ///
@@ -267,6 +366,7 @@ struct Sink<'a> {
     channels: usize,
     cap: usize,
     buf: &'a Arc<Mutex<Vec<f32>>>,
+    last: &'a Arc<Mutex<Instant>>,
     fault: &'a Arc<Mutex<Option<String>>>,
 }
 
@@ -282,11 +382,13 @@ impl Sink<'_> {
         T: cpal::SizedSample + Send + 'static,
     {
         let (buf, channels, cap) = (Arc::clone(self.buf), self.channels, self.cap);
+        let last = Arc::clone(self.last);
         // 壊れたら残す。読むのは listen() の入口と出口。
         let broke = Arc::clone(self.fault);
         Ok(device.build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
+                *lock(&last) = Instant::now();
                 let mut b = lock(&buf);
                 for frame in data.chunks(channels) {
                     b.push(frame.iter().map(|&s| conv(s)).sum::<f32>() / channels as f32);
@@ -438,6 +540,18 @@ mod tests {
         trim(&mut burst, CAP);
         assert_eq!(burst.len(), CAP);
         assert_eq!(burst[0], 9_900.0);
+    }
+
+    /// 止まったかどうかは、最後に音が来てからの時間だけで決める。
+    #[test]
+    fn a_stream_is_stalled_only_after_a_long_silence_from_the_device() {
+        let t = Instant::now();
+        // ふだんの周期（数ミリ秒）では止まったとみなさない。
+        assert!(quiet_for(t, t + Duration::from_millis(20)) < STALL);
+        // 1秒届かなければ止まっている。
+        assert!(quiet_for(t, t + STALL) >= STALL);
+        // コールバックが計測の直後に時刻を書いても、負にならず 0 で済む。
+        assert_eq!(quiet_for(t + STALL, t), Duration::ZERO);
     }
 
     #[test]
